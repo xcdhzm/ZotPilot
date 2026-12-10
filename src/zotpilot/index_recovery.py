@@ -446,7 +446,9 @@ def verify_recovery(
 
         stored_dim = (collection.metadata or {}).get("embedding_dimensions")
         if stored_dim is not None and stored_dim != dim:
-            raise RecoveryVerificationError(f"dimension mismatch: recovered index reports {stored_dim}, configured {dim}")
+            raise RecoveryVerificationError(
+                f"dimension mismatch: recovered index reports {stored_dim}, configured {dim}"
+            )
 
         if sample_id is not None and sample_vector is not None:
             result = collection.query(query_embeddings=[sample_vector], n_results=1)  # type: ignore[arg-type]
