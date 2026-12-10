@@ -49,8 +49,10 @@
 - 全量测试：**19 failed, 1204 passed, 3 skipped, 1 xfailed**（253.6s）；19 个失败全部是
   基线已有的 Windows/平台性用例（基线为 27 failed / 1151 passed），无新增失败；
   详见 `docs/A_FULL_TEST.txt`。
-- 生产数据只读对照：fork 扫描返回 852 篇（850 PDF + 2 EPUB），生产 Chroma 为 848 个 doc_id；
-  差集恰好是 4 篇应新增条目（2 篇 document 规划文件 + 2 本 EPUB），Chroma 侧无孤儿。
+- 生产数据只读对照：索引前 fork 扫描 852 篇（850 PDF + 2 EPUB），Chroma 848 个 doc_id；
+  差集恰好是 4 篇应新增条目（2 篇 document + 2 本 EPUB），Chroma 侧无孤儿。
+- fork 增量实测：`indexed=4, failed=0, empty=0`；索引后 Chroma **852 doc_ids / 59,449 chunks**，
+  与扫描集合完全一致；旧 848 篇无缺失/误删。
 
 ## gpt-6.1-sol 代码审查发现与修复
 

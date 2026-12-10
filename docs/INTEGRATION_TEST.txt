@@ -12,12 +12,15 @@ ZotPilot A+B 整合测试记录（2026-12-10）
    - tests/test_zotero_client.py + test_orphan_guard.py + test_state.py: 48 passed
    - tests/test_netenv.py + test_vector_store.py 等此前 76 passed
 
-3) 生产只读对照（未写入）
-   python verify_production_readonly.py
-   - Zotero 可索引：852（850 PDF + 2 EPUB）
-   - Chroma doc_id：848
-   - in_zotero_not_chroma=4（2 本 EPUB + 2 篇 document，均为本次修复后应新增）
-   - in_chroma_not_zotero=0（无孤儿）
+3) 生产只读对照 + fork 增量实测
+   - 索引前：Zotero 可索引 852，Chroma 848，差 4（2 本 EPUB + 2 篇 document）
+   - fork 增量：`python -m zotpilot.cli index --max-pages 0 --no-vision --batch-size 0`
+     indexed=4, failed=0, empty=0；848 already_indexed，0 reindex
+   - 索引后：Chroma 852 doc_ids / 59,449 chunks；`in_zotero_not_chroma=0`,
+     `in_chroma_not_zotero=0`；旧 848 篇无缺失
+   - 新增 chunk：6AJZK7S5=506、BT4QS3ZT=579、GT8AX4AK=34、MPAQ58ES=82
+   - 备份：F:\zotpilot-data\chroma-backup-20261210-fork
+   - 注：MCP 服务需重启/刷新查询缓存后才检索得到新条目
 
 说明：最终两处审查修复（live 快照、EPUB 实体）后，尝试再次全量复跑时本机
 pytest 吞吐明显下降（约 1 用例/秒，前一次约 4-6 用例/秒），未等待完整跑完；
