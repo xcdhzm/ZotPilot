@@ -1,0 +1,28 @@
+A 线全量测试结果（2026-12-10）
+命令：
+  PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests -q -p no:cacheprovider --no-cov
+
+结果：19 failed, 1204 passed, 3 skipped, 1 xfailed in 253.64s
+
+失败全部为改动前基线已有的 Windows/平台性用例（基线 27 failed, 1151 passed）：
+- tests/test_annotator.py::test_preflight_readonly_parent
+- tests/test_bootstrap_install.py::TestZotpilotBinaryResolution::test_pip_mac
+- tests/test_cli_update.py::TestGetSkillDirs::test_duplicate_canonical_prefers_non_symlink
+- tests/test_cli_update.py::TestGetSkillDirs::test_broken_symlink_warned_not_silently_dropped
+- tests/test_cli_update.py::TestCmdUpdate::test_check_no_subprocess
+- tests/test_cli_update.py::TestCmdUpdate::test_symlink_skill_dir_skipped
+- tests/test_config.py::TestConfigSave::test_save_file_permissions
+- tests/test_platforms_cross.py::TestConfigDataDirs::test_mac_config_dir
+- tests/test_platforms_cross.py::TestConfigDataDirs::test_linux_config_dir
+- tests/test_platforms_cross.py::TestConfigDataDirs::test_old_config_path_mac
+- tests/test_platforms_cross.py::TestZoteroDetector::test_mac_profile_dir
+- tests/test_platforms_cross.py::TestZoteroDetector::test_windows_profile_dir
+- tests/test_platforms_cross.py::TestZoteroDetector::test_fallback_to_home_zotero
+- tests/test_platforms_cross.py::TestBinaryResolution::test_zotpilot_command_unix_user_path
+- tests/test_platforms_cross.py::TestMCPConfigPaths::test_claude_config_path
+- tests/test_platforms_cross.py::TestMCPConfigPaths::test_codex_config_path
+- tests/test_platforms_cross.py::TestMCPConfigPaths::test_opencode_config_path
+- tests/test_registration_formats.py::TestOpenCodeConfigWrite::test_unix_permissions
+- tests/test_tutor_tools.py::test_profile_path_platform_aware_with_legacy_fallback
+
+相比基线，index_recovery 的 3 个用例与 profile_library 的 5 个用例已转为通过；无新增失败。
