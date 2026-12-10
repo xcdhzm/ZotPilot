@@ -206,7 +206,7 @@ class ZoteroClient:
         self, data_dir: Path, library_id: int = 1,
         storage_dir: Path | None = None, read_mode: str = "auto",
     ):
-        if read_mode not in {"auto", "immutable", "wal", "snapshot"}:
+        if read_mode not in {"auto", "immutable", "wal", "snapshot", "live"}:
             raise ValueError(f"Unknown Zotero read mode: {read_mode}")
         self.data_dir = Path(data_dir)
         self.storage_dir = Path(storage_dir) if storage_dir is not None else self.data_dir / "storage"
@@ -215,6 +215,7 @@ class ZoteroClient:
         self.library_id = library_id
         self.read_mode = read_mode
         self._snapshot: ZoteroSnapshot | None = None
+        self._live_signature: tuple | None = None
         self._closed = False
         if not self.db_path.exists():
             raise FileNotFoundError(f"Zotero database not found: {self.db_path}")
@@ -225,6 +226,8 @@ class ZoteroClient:
         source = self.data_dir / "zotero.sqlite"
         wal = source.with_name(source.name + "-wal")
         mode = self.read_mode
+        if mode == "live":
+            mode = "snapshot"
         if mode == "auto":
             mode = "snapshot" if wal.exists() and wal.stat().st_size else "immutable"
         snapshot = ZoteroSnapshot(self.data_dir, self.storage_dir) if mode == "snapshot" else None
@@ -234,6 +237,26 @@ class ZoteroClient:
         self.db_path = snapshot.db_path if snapshot is not None else source
         self._effective_read_mode = mode
         self._closed = False
+        if self.read_mode == "live" and snapshot is not None:
+            self._live_signature = self._source_signature()
+
+    def _source_signature(self) -> tuple:
+        source = self.data_dir / "zotero.sqlite"
+        return tuple(
+            (path.stat().st_size, path.stat().st_mtime_ns) if path.exists() else None
+            for path in (
+                source,
+                source.with_name(source.name + "-wal"),
+                source.with_name(source.name + "-shm"),
+            )
+        )
+
+    def _refresh_live_if_changed(self) -> None:
+        if self.read_mode != "live" or self._effective_read_mode != "snapshot":
+            return
+        signature = self._source_signature()
+        if self._snapshot is None or signature != self._live_signature:
+            self.refresh()
 
     @property
     def snapshot_verified(self) -> bool:
@@ -243,6 +266,7 @@ class ZoteroClient:
     def _connect(self) -> sqlite3.Connection:
         if self._closed:
             raise RuntimeError("ZoteroClient is closed")
+        self._refresh_live_if_changed()
         conn = sqlite3.connect(_sqlite_uri(self.db_path, self._effective_read_mode), uri=True)
         conn.execute("PRAGMA query_only=ON")
         return conn

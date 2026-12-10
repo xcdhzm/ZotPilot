@@ -30,6 +30,7 @@ def wal_db(tmp_path):
     ("auto", {"OLD", "NEW"}),
     ("snapshot", {"OLD", "NEW"}),
     ("wal", {"OLD", "NEW"}),
+    ("live", {"OLD", "NEW"}),
 ])
 def test_wal_visibility_and_real_storage(wal_db, mode, expected):
     data_dir, _writer = wal_db
@@ -65,6 +66,31 @@ def test_snapshot_is_stable_until_refresh(wal_db):
         client.refresh()
         assert client.item_exists("LATER")
         assert not old_dir.exists()
+
+
+def test_live_refreshes_private_snapshot_on_source_change(wal_db):
+    data_dir, writer = wal_db
+    with ZoteroClient(data_dir, read_mode="live") as client:
+        assert not client.item_exists("LATER")
+        writer.execute("INSERT INTO items VALUES (3, 'LATER', 1)")
+        writer.commit()
+        assert client.item_exists("LATER")
+        assert client.snapshot_verified
+
+
+def test_live_reads_snapshot_under_exclusive_lock(tmp_path):
+    writer = sqlite3.connect(tmp_path / "zotero.sqlite")
+    try:
+        writer.executescript("""
+            PRAGMA locking_mode=EXCLUSIVE;
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE items (key TEXT, libraryID INTEGER);
+            INSERT INTO items VALUES ('X', 1);
+        """)
+        with ZoteroClient(tmp_path, read_mode="live") as client:
+            assert client.get_existing_item_keys() == {"X"}
+    finally:
+        writer.close()
 
 
 def test_auto_without_wal_and_custom_storage(tmp_path):

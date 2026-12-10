@@ -22,7 +22,10 @@ def epub_book(tmp_path):
             <manifest><item id="second" href="second.xhtml" media-type="application/xhtml+xml"/>
             <item id="first" href="first.xhtml" media-type="application/xhtml+xml"/></manifest>
             <spine><itemref idref="first"/><itemref idref="second"/></spine></package>''')
-        for name, text in [("first", "First chapter body"), ("second", "Second chapter body")]:
+        for name, text in [
+            ("first", "First chapter body&nbsp;with entity"),
+            ("second", "Second chapter body"),
+        ]:
             book.writestr(f"OPS/{name}.xhtml", f'''<html xmlns="http://www.w3.org/1999/xhtml">
                 <head><title>Book</title></head><body><p>{text}</p></body></html>''')
     return path

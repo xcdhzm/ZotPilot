@@ -1,6 +1,8 @@
 """Offline EPUB text reflow through PyMuPDF Story."""
+import html.entities
 import os
 import posixpath
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -8,6 +10,23 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import pymupdf
+
+_XML_PREDEFINED = {"amp", "lt", "gt", "quot", "apos"}
+
+
+def _replace_named_entities(text: str) -> str:
+    """Make HTML4/XHTML named entities parseable without loading a DTD."""
+    def replace(match: re.Match) -> str:
+        name = match.group(1)
+        if name in _XML_PREDEFINED:
+            return match.group(0)
+        codepoint = html.entities.name2codepoint.get(name)
+        if codepoint is not None:
+            return chr(codepoint)
+        value = html.entities.html5.get(name + ";")
+        return value if value else "�"
+
+    return re.sub(r"&([A-Za-z][A-Za-z0-9]+);", replace, text)
 
 
 def epub_to_pdf(epub_path: Path, out_path: Path | None = None) -> Path:
@@ -31,7 +50,8 @@ def epub_to_pdf(epub_path: Path, out_path: Path | None = None) -> Path:
                 continue
             href = unquote(item["href"].split("#", 1)[0])
             chapter_path = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), href))
-            root = ET.fromstring(book.read(chapter_path))
+            chapter = book.read(chapter_path).decode("utf-8", errors="replace")
+            root = ET.fromstring(_replace_named_entities(chapter))
             # Story accepts HTML, not XML namespaces. Preserve text and basic markup.
             for element in root.iter():
                 element.tag = element.tag.rsplit("}", 1)[-1]

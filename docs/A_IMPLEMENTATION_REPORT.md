@@ -52,9 +52,23 @@
 - 生产数据只读对照：fork 扫描返回 852 篇（850 PDF + 2 EPUB），生产 Chroma 为 848 个 doc_id；
   差集恰好是 4 篇应新增条目（2 篇 document 规划文件 + 2 本 EPUB），Chroma 侧无孤儿。
 
-## 审查后的收尾修正
+## gpt-6.1-sol 代码审查发现与修复
 
-- `state._get_zotero()` 改用 `read_mode="wal"`，修复 MCP 长驻进程的 WAL 视图冻结。
+审查在 80 个相关测试通过之外，额外构造了锁定/非法实体场景，发现：
+
+1. **[P1] MCP 读工具在 Zotero 独占锁下失败**：`read_mode="wal"` 的直连
+   `mode=ro` 在 `locking_mode=EXCLUSIVE` 时抛 `database is locked`。
+   已新增 `read_mode="live"`：每次连接前比较源 DB/WAL/SHM 的 size/mtime，
+   变化时重建私有快照；`state._get_zotero()` 改用 `live`。
+   新增 `test_live_refreshes_private_snapshot_on_source_change` 与
+   `test_live_reads_snapshot_under_exclusive_lock`（11 passed）。
+2. **[P2] EPUB XHTML 命名实体**：`&nbsp;` 等实体导致 `ET.fromstring` 抛
+   `ParseError`，整本书无法入库。已按 HTML4/HTML5 实体表离线替换为字符，
+   未知实体替换为 U+FFFD；测试 EPUB 首章加入 `&nbsp;`，6 passed。
+3. 诊断查询补上回收站附件过滤；修正一处 ruff 行宽。
+
+## 其他审查后的收尾修正
+
 - 撤销了测试 `conftest.py` 对 `HOME/APPDATA/TMP` 的全局重定向（会干扰平台/子进程测试）；
   保留原有会话/密钥隔离。
 - `ZoteroSnapshot.close()` 使用 `ignore_errors=True`，避免临时目录清理把索引变成失败。
