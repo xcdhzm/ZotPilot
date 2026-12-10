@@ -20,8 +20,9 @@
 
 ## 安全不变量
 
-1. **不使用 `immutable=1` 读取带 WAL 的库**。`auto` 模式在 `-wal` 非空时复制
-   `zotero.sqlite`/`-wal`/`-shm` 到临时目录，对副本 checkpoint 后再只读打开；
+1. **不使用 `immutable=1` 读取带 WAL 的库**。`auto` 模式总是复制
+   `zotero.sqlite`/`-wal`/`-shm` 到临时目录（即使 WAL 为空，避免 Zotero 独占锁/
+   写入窗口），对副本 checkpoint 后再只读打开；
    `storage/` 始终指向真实目录，不复制附件。
 2. **类型过滤按 `typeName`**：排除 `note`/`annotation`，保留 `attachment`/`document`。
 3. **附件选择**：排除 `deletedItems`；同一父条目按 `linkMode`（0 优先）与 `itemID DESC`
