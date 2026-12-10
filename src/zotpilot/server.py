@@ -51,6 +51,9 @@ def _redirect_pymupdf_messages():
 
 def main():
     """Run the MCP server."""
+    from .netenv import sanitize_proxy_env
+
+    sanitize_proxy_env()
     _redirect_pymupdf_messages()
     _check_skill_drift()
     mcp.run()

@@ -396,12 +396,30 @@ def _mass_delete_refusal_reason(
     return None
 
 
+def zotero_orphan_protection(zotero, store, current_doc_ids: set[str]) -> tuple[set[str], bool]:
+    """Verify absence in the same checkpointed snapshot used for the PDF scan."""
+    protected: set[str] = set()
+    verified = getattr(zotero, "snapshot_verified", False) is True
+    if verified:
+        try:
+            protected = zotero.get_existing_item_keys() - current_doc_ids
+            for key in set(store.get_indexed_doc_ids()) - current_doc_ids - protected:
+                if zotero.item_exists(key):
+                    protected.add(key)
+        except Exception:
+            logger.exception("Cannot verify orphan candidates; preserving indexed documents")
+            verified = False
+    return protected, verified
+
+
 def reconcile_orphaned_index_docs(
     store,
     current_doc_ids: set[str],
     *,
     allow_mass_delete: bool = False,
     library_unreachable: bool = False,
+    protected_doc_ids: set[str] | None = None,
+    snapshot_verified: bool = True,
 ) -> dict:
     """Delete orphaned indexed docs from Chroma and return a summary.
 
@@ -417,12 +435,24 @@ def reconcile_orphaned_index_docs(
     """
     indexed = set(store.get_indexed_doc_ids())
     orphaned = sorted(indexed - set(current_doc_ids))
+    protected = set(protected_doc_ids or ())
+    deletable = sorted(set(orphaned) - protected)
+    extra = {"protected_doc_ids": sorted(protected), "snapshot_verified": snapshot_verified}
+
+    if not snapshot_verified:
+        return {
+            "orphaned_doc_ids": orphaned,
+            "deleted_count": 0,
+            "refused_mass_delete": True,
+            "skipped_reason": "Zotero snapshot is not verified; refusing orphan deletion",
+            **extra,
+        }
 
     if orphaned:
         reason = _mass_delete_refusal_reason(
             current_doc_ids=current_doc_ids,
             library_unreachable=library_unreachable,
-            orphan_count=len(orphaned),
+            orphan_count=len(deletable),
             index_size=len(indexed),
             allow_mass_delete=allow_mass_delete,
         )
@@ -438,12 +468,14 @@ def reconcile_orphaned_index_docs(
                 "deleted_count": 0,
                 "refused_mass_delete": True,
                 "skipped_reason": reason,
+                **extra,
             }
 
-    for doc_id in orphaned:
+    for doc_id in deletable:
         store.delete_document(doc_id)
     return {
         "orphaned_doc_ids": orphaned,
-        "deleted_count": len(orphaned),
+        "deleted_count": len(deletable),
         "refused_mass_delete": False,
+        **extra,
     }

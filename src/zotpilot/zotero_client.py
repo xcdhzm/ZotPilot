@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from .models import ZoteroItem
+from .zotero_snapshot import ZoteroSnapshot
 
 
 class _HTMLStripper(HTMLParser):
@@ -27,13 +28,13 @@ def _strip_html(html: str) -> str:
     return stripper.get_text()
 
 
-def _sqlite_uri(path: Path) -> str:
+def _sqlite_uri(path: Path, read_mode: str = "immutable") -> str:
     """Build a SQLite URI for read-only access, cross-platform.
 
     On Windows, Path.as_uri() produces 'file:///C:/...' which SQLite accepts.
     On Unix, it produces 'file:///home/...' which also works.
     """
-    return path.as_uri() + "?mode=ro&immutable=1"
+    return path.resolve().as_uri() + ("?mode=ro" if read_mode == "wal" else "?mode=ro&immutable=1")
 
 
 def _normalize_doi_text(doi: str | None) -> str | None:
@@ -63,7 +64,7 @@ class ZoteroClient:
     Read-only access to Zotero's SQLite database.
 
     Key schema notes:
-    - itemTypeID 1 = note, 14 = attachment (filter these for "real" items)
+    - Item type IDs vary by installation; filter using itemTypes.typeName
     - EAV pattern: itemData + itemDataValues + fields tables
     - Attachments: linkMode 0,1,4 = storage/{key}/, linkMode 2 = linked file
     """
@@ -74,7 +75,9 @@ class ZoteroClient:
         base_items AS (
             SELECT items.itemID, items."key" AS itemKey, items.itemTypeID
             FROM items
-            WHERE items.itemTypeID NOT IN (1, 14)
+            WHERE items.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
               AND items.itemID NOT IN (SELECT itemID FROM deletedItems)
               AND items.libraryID = ?
         ),
@@ -138,23 +141,26 @@ class ZoteroClient:
             GROUP BY items.itemID
         ),
         pdfs AS (
-            SELECT parentItemID, attachmentKey, linkMode, path
+            SELECT parentItemID, attachmentKey, linkMode, path, contentType
             FROM (
                 SELECT
                     COALESCE(ia.parentItemID, ia.itemID) AS parentItemID,
                     items."key" AS attachmentKey,
                     ia.linkMode,
                     ia.path,
+                    ia.contentType,
                     ROW_NUMBER() OVER (
                         PARTITION BY COALESCE(ia.parentItemID, ia.itemID)
                         ORDER BY
-                            CASE WHEN ia.linkMode = 0 THEN 0 ELSE 1 END,  -- 0=imported_file, 1=imported_url, 2=linked
+                            ia.linkMode,  -- 0=imported_file, 1=imported_url, 2=linked
                             ia.itemID DESC
                     ) AS rn
                 FROM itemAttachments ia
                 JOIN items ON ia.itemID = items.itemID
-                WHERE ia.contentType = 'application/pdf'
+                WHERE ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
+                  AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+                  AND items.itemID NOT IN (SELECT itemID FROM deletedItems)
             )
             WHERE rn = 1
         )
@@ -169,7 +175,8 @@ class ZoteroClient:
         COALESCE(item_collections.collection_names, '') AS collections,
         pdfs.attachmentKey,
         pdfs.linkMode,
-        pdfs.path
+        pdfs.path,
+        pdfs.contentType
     FROM base_items
     LEFT JOIN titles ON base_items.itemID = titles.itemID
     LEFT JOIN years ON base_items.itemID = years.itemID
@@ -185,26 +192,93 @@ class ZoteroClient:
     @classmethod
     def resolve_group_library_id(cls, data_dir: Path, group_id: int) -> int:
         """Look up the SQLite libraryID for a Zotero group."""
-        db_path = Path(data_dir) / "zotero.sqlite"
-        conn = sqlite3.connect(_sqlite_uri(db_path), uri=True)
-        try:
-            row = conn.execute(
-                "SELECT libraryID FROM groups WHERE groupID = ?",
-                (group_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"Group {group_id} not found in Zotero database")
-            return row[0]
-        finally:
-            conn.close()
+        with cls(data_dir, read_mode="snapshot") as client:
+            conn = client._connect()
+            try:
+                row = conn.execute("SELECT libraryID FROM groups WHERE groupID = ?", (group_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Group {group_id} not found in Zotero database")
+                return row[0]
+            finally:
+                conn.close()
 
-    def __init__(self, data_dir: Path, library_id: int = 1):
+    def __init__(
+        self, data_dir: Path, library_id: int = 1,
+        storage_dir: Path | None = None, read_mode: str = "auto",
+    ):
+        if read_mode not in {"auto", "immutable", "wal", "snapshot"}:
+            raise ValueError(f"Unknown Zotero read mode: {read_mode}")
         self.data_dir = Path(data_dir)
+        self.storage_dir = Path(storage_dir) if storage_dir is not None else self.data_dir / "storage"
         self.db_path = self.data_dir / "zotero.sqlite"
         self.bbt_db_path = self.data_dir / "better-bibtex.sqlite"
         self.library_id = library_id
+        self.read_mode = read_mode
+        self._snapshot: ZoteroSnapshot | None = None
+        self._closed = False
         if not self.db_path.exists():
             raise FileNotFoundError(f"Zotero database not found: {self.db_path}")
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Replace the private snapshot before a new library scan."""
+        source = self.data_dir / "zotero.sqlite"
+        wal = source.with_name(source.name + "-wal")
+        mode = self.read_mode
+        if mode == "auto":
+            mode = "snapshot" if wal.exists() and wal.stat().st_size else "immutable"
+        snapshot = ZoteroSnapshot(self.data_dir, self.storage_dir) if mode == "snapshot" else None
+        if self._snapshot is not None:
+            self._snapshot.close()
+        self._snapshot = snapshot
+        self.db_path = snapshot.db_path if snapshot is not None else source
+        self._effective_read_mode = mode
+        self._closed = False
+
+    @property
+    def snapshot_verified(self) -> bool:
+        # Only the checkpointed private copy is suitable for destructive cleanup.
+        return not self._closed and self._snapshot is not None
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("ZoteroClient is closed")
+        conn = sqlite3.connect(_sqlite_uri(self.db_path, self._effective_read_mode), uri=True)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def close(self) -> None:
+        if self._snapshot is not None:
+            self._snapshot.close()
+            self._snapshot = None
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def __del__(self):
+        if getattr(self, "_snapshot", None) is not None:
+            self.close()
+
+    def get_existing_item_keys(self) -> set[str]:
+        """Include trash and unresolved attachments so cleanup can protect them."""
+        conn = self._connect()
+        try:
+            return {r[0] for r in conn.execute('SELECT key FROM items WHERE libraryID = ?', (self.library_id,))}
+        finally:
+            conn.close()
+
+    def item_exists(self, item_key: str) -> bool:
+        conn = self._connect()
+        try:
+            return conn.execute(
+                'SELECT 1 FROM items WHERE key = ? AND libraryID = ?', (item_key, self.library_id),
+            ).fetchone() is not None
+        finally:
+            conn.close()
 
     def _load_citation_keys(self) -> dict[str, str]:
         """Load BetterBibTeX citation keys. Returns itemKey -> citationKey mapping."""
@@ -233,20 +307,19 @@ class ZoteroClient:
             return None
 
         if link_mode == 2:
-            # Linked file - would need base dir from Zotero prefs
-            # Skip for now, or make configurable
-            return None
+            linked = Path(path_field)
+            return linked if linked.is_absolute() and linked.is_file() else None
 
         if path_field.startswith("storage:"):
             filename = path_field[len("storage:"):]
-            full_path = self.data_dir / "storage" / attachment_key / filename
-            return full_path if full_path.exists() else None
+            full_path = self.storage_dir / attachment_key / filename
+            return full_path if full_path.is_file() else None
 
         return None
 
     def get_all_items_with_pdfs(self) -> list[ZoteroItem]:
         """Get all Zotero items that have PDF attachments."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
 
         try:
@@ -256,7 +329,12 @@ class ZoteroClient:
             conn.close()
 
         citation_keys = self._load_citation_keys()
-        return [self._row_to_item(row, citation_keys) for row in rows]
+        candidates = self._attachment_candidates()
+        unique = {}
+        for row in rows:
+            item = self._row_to_item(row, citation_keys, candidates.get(row["itemKey"]))
+            unique.setdefault(item.item_key, item)
+        return list(unique.values())
 
     def get_library_diagnostics(self) -> dict:
         """
@@ -271,14 +349,16 @@ class ZoteroClient:
           pdf_unresolved: list of (itemKey, title, reason) for PDF
               attachments that couldn't be resolved
         """
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
 
         try:
             # Total library items (non-note, non-attachment, non-deleted)
             total = conn.execute("""
                 SELECT COUNT(*) FROM items
-                WHERE itemTypeID NOT IN (1, 14)
+                WHERE itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND libraryID = ?
             """, (self.library_id,)).fetchone()[0]
@@ -288,7 +368,7 @@ class ZoteroClient:
                 SELECT DISTINCT COALESCE(ia.parentItemID, ia.itemID)
                 FROM itemAttachments ia
                 JOIN items ON COALESCE(ia.parentItemID, ia.itemID) = items.itemID
-                WHERE ia.contentType = 'application/pdf'
+                WHERE ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
                   AND items.libraryID = ?
             """, (self.library_id,)).fetchall())
@@ -301,7 +381,9 @@ class ZoteroClient:
                            COUNT(DISTINCT COALESCE(ia.parentItemID, ia.itemID))
                     FROM itemAttachments ia
                     JOIN items base ON COALESCE(ia.parentItemID, ia.itemID) = base.itemID
-                    WHERE base.itemTypeID NOT IN (1, 14)
+                    WHERE base.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                       AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
                       AND base.libraryID = ?
                       AND COALESCE(ia.parentItemID, ia.itemID) NOT IN ({placeholders})
@@ -313,7 +395,9 @@ class ZoteroClient:
                            COUNT(DISTINCT COALESCE(ia.parentItemID, ia.itemID))
                     FROM itemAttachments ia
                     JOIN items base ON COALESCE(ia.parentItemID, ia.itemID) = base.itemID
-                    WHERE base.itemTypeID NOT IN (1, 14)
+                    WHERE base.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                       AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
                       AND base.libraryID = ?
                     GROUP BY ia.contentType
@@ -340,10 +424,12 @@ class ZoteroClient:
                     JOIN fields f ON id2.fieldID = f.fieldID
                     WHERE f.fieldName = 'title'
                 ) t ON base.itemID = t.itemID
-                WHERE base.itemTypeID NOT IN (1, 14)
+                WHERE base.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND base.libraryID = ?
-                  AND ia.contentType = 'application/pdf'
+                  AND ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
             """, (self.library_id,)).fetchall()
         finally:
@@ -387,7 +473,9 @@ class ZoteroClient:
         base_items AS (
             SELECT items.itemID, items."key" AS itemKey, items.itemTypeID, items.dateAdded
             FROM items
-            WHERE items.itemTypeID NOT IN (1, 14)
+            WHERE items.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
               AND items.itemID NOT IN (SELECT itemID FROM deletedItems)
               AND items."key" = ?
               AND items.libraryID = ?
@@ -452,23 +540,26 @@ class ZoteroClient:
             GROUP BY items.itemID
         ),
         pdfs AS (
-            SELECT parentItemID, attachmentKey, linkMode, path
+            SELECT parentItemID, attachmentKey, linkMode, path, contentType
             FROM (
                 SELECT
                     COALESCE(ia.parentItemID, ia.itemID) AS parentItemID,
                     items."key" AS attachmentKey,
                     ia.linkMode,
                     ia.path,
+                    ia.contentType,
                     ROW_NUMBER() OVER (
                         PARTITION BY COALESCE(ia.parentItemID, ia.itemID)
                         ORDER BY
-                            CASE WHEN ia.linkMode = 0 THEN 0 ELSE 1 END,  -- 0=imported_file, 1=imported_url, 2=linked
+                            ia.linkMode,  -- 0=imported_file, 1=imported_url, 2=linked
                             ia.itemID DESC
                     ) AS rn
                 FROM itemAttachments ia
                 JOIN items ON ia.itemID = items.itemID
-                WHERE ia.contentType = 'application/pdf'
+                WHERE ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
+                  AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+                  AND items.itemID NOT IN (SELECT itemID FROM deletedItems)
             )
             WHERE rn = 1
         )
@@ -484,6 +575,7 @@ class ZoteroClient:
         pdfs.attachmentKey,
         pdfs.linkMode,
         pdfs.path,
+        pdfs.contentType,
         base_items.dateAdded
     FROM base_items
     LEFT JOIN titles ON base_items.itemID = titles.itemID
@@ -522,18 +614,54 @@ class ZoteroClient:
         JOIN tags ON itemTags.tagID = tags.tagID
         GROUP BY items.itemID
     ) item_tags ON notes.itemID = item_tags.itemID
-    WHERE notes.itemTypeID = 1
+    WHERE notes.itemTypeID IN (SELECT itemTypeID FROM itemTypes WHERE typeName = 'note')
       AND notes.itemID NOT IN (SELECT itemID FROM deletedItems)
       AND notes.libraryID = ?
 """
 
-    def _row_to_item(self, row, citation_keys: dict[str, str]) -> ZoteroItem:
+    PDF_CANDIDATES_SQL = """
+        SELECT parent.key AS itemKey, attachment.key AS attachmentKey,
+               ia.linkMode, ia.path, ia.contentType
+        FROM itemAttachments ia
+        JOIN items attachment ON attachment.itemID = ia.itemID
+        JOIN items parent ON parent.itemID = COALESCE(ia.parentItemID, ia.itemID)
+        WHERE ia.contentType IN ('application/pdf', 'application/epub+zip')
+          AND ia.linkMode IN (0, 1, 2)
+          AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+          AND attachment.itemID NOT IN (SELECT itemID FROM deletedItems)
+          AND parent.libraryID = ?
+        ORDER BY ia.linkMode, ia.itemID DESC
+    """
+
+    def _attachment_candidates(self, item_key: str | None = None) -> dict[str, list]:
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            sql = self.PDF_CANDIDATES_SQL
+            params = [self.library_id]
+            if item_key is not None:
+                sql = sql.replace("ORDER BY", "AND parent.key = ? ORDER BY")
+                params.append(item_key)
+            candidates: dict[str, list] = {}
+            for row in conn.execute(sql, params):
+                candidates.setdefault(row["itemKey"], []).append(row)
+            return candidates
+        finally:
+            conn.close()
+
+    def _row_to_item(self, row, citation_keys: dict[str, str], candidates=None) -> ZoteroItem:
         """Convert a database row to a ZoteroItem."""
-        pdf_path = self._resolve_pdf_path(
-            row["path"],
-            row["linkMode"],
-            row["attachmentKey"]
-        ) if row["attachmentKey"] else None
+        attachment = row
+        pdf_path = None
+        for candidate in candidates or [row]:
+            if not candidate["attachmentKey"]:
+                continue
+            resolved = self._resolve_pdf_path(candidate["path"], candidate["linkMode"], candidate["attachmentKey"])
+            if resolved is not None:
+                attachment, pdf_path = candidate, resolved
+                break
+        if pdf_path is None and candidates:
+            attachment = candidates[0]  # Retain the preferred candidate's MIME type for diagnostics.
         item_key = row["itemKey"]
         return ZoteroItem(
             item_key=item_key,
@@ -541,6 +669,7 @@ class ZoteroClient:
             authors=row["authors"],
             year=row["year"],
             pdf_path=pdf_path,
+            content_type=attachment["contentType"] or "application/pdf",
             citation_key=citation_keys.get(item_key, ""),
             publication=row["publication"],
             doi=row["doi"],
@@ -551,7 +680,7 @@ class ZoteroClient:
 
     def get_item(self, item_key: str) -> ZoteroItem | None:
         """Get a specific item by key (single-item SQL, not full table scan)."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             cursor = conn.execute(self.SINGLE_ITEM_SQL, (item_key, self.library_id))
@@ -563,7 +692,7 @@ class ZoteroClient:
             return None
 
         citation_keys = self._load_citation_keys()
-        return self._row_to_item(row, citation_keys)
+        return self._row_to_item(row, citation_keys, self._attachment_candidates(item_key).get(item_key))
 
     def get_item_key_by_doi(self, doi: str | None) -> str | None:
         """Return the first non-deleted top-level item key matching a DOI."""
@@ -571,7 +700,7 @@ class ZoteroClient:
         if not normalized:
             return None
 
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         try:
             row = conn.execute(
                 """
@@ -588,7 +717,9 @@ class ZoteroClient:
                         ),
                         'doi:', ''
                       ) = ?
-                  AND i.itemTypeID NOT IN (1, 14)
+                  AND i.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND i.libraryID = ?
                 LIMIT 1
@@ -605,7 +736,7 @@ class ZoteroClient:
         if not normalized:
             return None
 
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         try:
             row = conn.execute(
                 """
@@ -616,7 +747,9 @@ class ZoteroClient:
                 JOIN fields f ON f.fieldID = id.fieldID
                 WHERE f.fieldName = 'extra'
                   AND lower(idv.value) LIKE ?
-                  AND i.itemTypeID NOT IN (1, 14)
+                  AND i.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND i.libraryID = ?
                 LIMIT 1
@@ -629,7 +762,7 @@ class ZoteroClient:
 
     def get_notes(self, item_key: str | None = None, query: str | None = None, limit: int = 20) -> list[dict]:
         """Get notes, optionally filtered by parent item or content search."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             sql = self.NOTES_SQL
@@ -689,7 +822,7 @@ class ZoteroClient:
         if not words:
             return set()
 
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         try:
             if operator.upper() == "AND":
                 return self._search_fulltext_and(conn, words)
@@ -749,7 +882,7 @@ class ZoteroClient:
 
     def get_all_collections(self) -> list[dict]:
         """Get all Zotero collections with hierarchy."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -769,7 +902,7 @@ class ZoteroClient:
 
     def get_collection_items(self, collection_key: str, limit: int = 100) -> list[dict]:
         """Get items in a specific collection by collection key."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -820,7 +953,9 @@ class ZoteroClient:
                 JOIN collectionItems ci ON i.itemID = ci.itemID
                 JOIN collections c ON ci.collectionID = c.collectionID
                 WHERE c.key = ?
-                  AND i.itemTypeID NOT IN (1, 14)
+                  AND i.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND i.libraryID = ?
                 LIMIT ?
@@ -843,7 +978,7 @@ class ZoteroClient:
 
     def get_all_tags(self) -> list[dict]:
         """Get all tags with usage counts, sorted by frequency."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -862,7 +997,7 @@ class ZoteroClient:
 
     def get_item_collections(self, item_key: str) -> list[dict]:
         """Get collections containing an item."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute("""
@@ -880,7 +1015,7 @@ class ZoteroClient:
 
     def get_item_abstract(self, item_key: str) -> str:
         """Get abstract text for a specific item."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute("""
@@ -897,7 +1032,7 @@ class ZoteroClient:
 
     def get_libraries(self) -> list[dict]:
         """List available Zotero libraries (user library + groups)."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             results = []
@@ -905,7 +1040,9 @@ class ZoteroClient:
             user_count = conn.execute("""
                 SELECT COUNT(*) FROM items
                 WHERE libraryID = 1
-                  AND itemTypeID NOT IN (1, 14)
+                  AND itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                   AND itemID NOT IN (SELECT itemID FROM deletedItems)
             """).fetchone()[0]
             results.append({
@@ -921,7 +1058,9 @@ class ZoteroClient:
                     SELECT g.groupID, g.name,
                            (SELECT COUNT(*) FROM items i
                             WHERE i.libraryID = g.libraryID
-                              AND i.itemTypeID NOT IN (1, 14)
+                              AND i.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
                               AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
                            ) AS itemCount
                     FROM groups g
@@ -1009,7 +1148,9 @@ class ZoteroClient:
         JOIN collections c ON ci.collectionID = c.collectionID
         GROUP BY items.itemID
     ) item_collections ON base.itemID = item_collections.itemID
-    WHERE base.itemTypeID NOT IN (1, 14)
+    WHERE base.itemTypeID NOT IN (
+                      SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
+                  )
       AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
       AND base.libraryID = ?
 """
@@ -1075,7 +1216,7 @@ class ZoteroClient:
         sql += " LIMIT ?"
         params.append(limit)
 
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(sql, params).fetchall()
@@ -1214,7 +1355,7 @@ class ZoteroClient:
 
     def get_feeds(self) -> list[dict]:
         """List all RSS feeds configured in Zotero."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             if not self._table_exists(conn, "feeds"):
@@ -1243,7 +1384,7 @@ class ZoteroClient:
 
     def get_feed_items(self, library_id: int, limit: int = 20) -> list[dict]:
         """Get items from a specific RSS feed."""
-        conn = sqlite3.connect(_sqlite_uri(self.db_path), uri=True)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         try:
             if not self._table_exists(conn, "feedItems"):

@@ -79,7 +79,7 @@ def _probe_chroma_db_access(db_path: Path) -> bool:
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return False
     # returncode == 0 -> openable; non-zero (real open error) or negative
     # (SIGSEGV child) -> unavailable. The READ/open path NEVER moves or recreates the dir.

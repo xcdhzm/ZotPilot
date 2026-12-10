@@ -186,6 +186,23 @@ class TestRecoverHnswZeroCost:
 
 
 class TestReembedFallback:
+    def test_missing_hnswlib_has_clear_error_without_touching_index(self, tmp_path, monkeypatch):
+        import sys
+
+        db_path = tmp_path / "chroma"
+        db_path.mkdir()
+        sentinel = db_path / "sentinel"
+        sentinel.write_bytes(b"original index")
+        backup = _make_backup(tmp_path, _ROWS)
+        before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        monkeypatch.setitem(sys.modules, "hnswlib", None)
+        with pytest.raises(HnswlibUnavailableError, match="chroma-hnswlib"):
+            recover_index(db_path, dim=4, source=backup)
+        after = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        assert after == before
+        assert sentinel.read_bytes() == b"original index"
+        assert not list(tmp_path.glob("chroma.recovered-*"))
+
     def test_reembed_fallback_costs_embed_calls(self, tmp_path):
         # P2.4: HNSW unreadable -> re-embed stored text via configured embedder (paid).
         db_path = tmp_path / "chroma"

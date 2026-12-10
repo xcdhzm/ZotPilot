@@ -16,6 +16,7 @@ def _create_search_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript("""
+        BEGIN;
         CREATE TABLE items (
             itemID INTEGER PRIMARY KEY,
             itemTypeID INTEGER,
@@ -23,6 +24,8 @@ def _create_search_db(tmp_path: Path) -> Path:
             key TEXT UNIQUE,
             libraryID INTEGER DEFAULT 1
         );
+        CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
         INSERT INTO fields VALUES (1, 'title');
@@ -49,6 +52,8 @@ def _create_search_db(tmp_path: Path) -> Path:
             linkMode INTEGER,
             path TEXT
         );
+
+        COMMIT;
     """)
     conn.close()
     return db_path

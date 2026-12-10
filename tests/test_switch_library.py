@@ -9,12 +9,17 @@ def _create_lib_db(tmp_path, with_groups=False):
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript("""
+        BEGIN;
         CREATE TABLE items (
             itemID INTEGER PRIMARY KEY, itemTypeID INTEGER,
             dateAdded TEXT DEFAULT '2024-01-01', key TEXT UNIQUE,
             libraryID INTEGER DEFAULT 1
         );
+        CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+
+        COMMIT;
     """)
     # Insert some items (libraryID=1 = user library)
     conn.execute("INSERT INTO items VALUES (1, 2, '2024-01-01', 'ITEM1', 1)")
@@ -23,6 +28,7 @@ def _create_lib_db(tmp_path, with_groups=False):
 
     if with_groups:
         conn.executescript("""
+        BEGIN;
             CREATE TABLE libraries (
                 libraryID INTEGER PRIMARY KEY,
                 type TEXT NOT NULL,
@@ -43,7 +49,9 @@ def _create_lib_db(tmp_path, with_groups=False):
                 version INT NOT NULL DEFAULT 0
             );
             INSERT INTO groups VALUES (100, 2, 'Lab Group', '', 0);
-        """)
+
+        COMMIT;
+    """)
         # Add an item in the group library
         conn.execute("INSERT INTO items VALUES (10, 2, '2024-01-01', 'GITEM1', 2)")
     conn.commit()

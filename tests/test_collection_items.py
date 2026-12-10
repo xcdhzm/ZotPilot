@@ -9,11 +9,14 @@ def _create_collection_db(tmp_path):
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript("""
+        BEGIN;
         CREATE TABLE items (
             itemID INTEGER PRIMARY KEY, itemTypeID INTEGER,
             dateAdded TEXT DEFAULT '2024-01-01', key TEXT UNIQUE,
             libraryID INTEGER DEFAULT 1
         );
+        CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
         INSERT INTO fields VALUES (1, 'title'), (5, 'abstractNote'), (6, 'url'),
@@ -37,6 +40,8 @@ def _create_collection_db(tmp_path):
             itemID INTEGER,
             orderIndex INTEGER DEFAULT 0
         );
+
+        COMMIT;
     """)
     # Create two collections with the SAME name
     conn.execute("INSERT INTO collections VALUES (1, 'Machine Learning', NULL, 'COL_A', 1)")
@@ -95,9 +100,12 @@ class TestGetCollectionItems:
         db_path = tmp_path / "zotero.sqlite"
         conn = sqlite3.connect(str(db_path))
         conn.executescript("""
+        BEGIN;
             CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER,
                                dateAdded TEXT, key TEXT UNIQUE, libraryID INTEGER DEFAULT 1);
-            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+            CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
+        CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
             CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
             INSERT INTO fields VALUES (1, 'title');
             CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
@@ -110,7 +118,9 @@ class TestGetCollectionItems:
                                      parentCollectionID INTEGER, key TEXT UNIQUE, libraryID INTEGER DEFAULT 1);
             CREATE TABLE collectionItems (collectionID INTEGER, itemID INTEGER, orderIndex INTEGER DEFAULT 0);
             INSERT INTO collections VALUES (1, 'Empty', NULL, 'EMPTY_COL', 1);
-        """)
+
+        COMMIT;
+    """)
         conn.commit()
         conn.close()
         client = ZoteroClient(tmp_path)

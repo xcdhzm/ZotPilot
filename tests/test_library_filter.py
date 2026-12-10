@@ -11,11 +11,14 @@ def _create_multi_library_db(tmp_path):
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript("""
+        BEGIN;
         CREATE TABLE items (
             itemID INTEGER PRIMARY KEY, itemTypeID INTEGER,
             dateAdded TEXT DEFAULT '2024-01-01', key TEXT UNIQUE,
             libraryID INTEGER DEFAULT 1
         );
+        CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
         INSERT INTO fields VALUES (1, 'title'), (5, 'abstractNote'),
@@ -47,6 +50,8 @@ def _create_multi_library_db(tmp_path):
         INSERT INTO libraries VALUES (1, 'user', 1, 1, 0, 0, 0, 0);
         INSERT INTO libraries VALUES (2, 'group', 1, 1, 0, 0, 0, 0);
         INSERT INTO groups VALUES (100, 2, 'Lab Group', '', 0);
+
+        COMMIT;
     """)
 
     # User library items (libraryID=1)
@@ -232,9 +237,12 @@ class TestCollectionItemsYear:
         db_path = tmp_path / "zotero.sqlite"
         conn = sqlite3.connect(str(db_path))
         conn.executescript("""
+        BEGIN;
             CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER,
                                dateAdded TEXT, key TEXT UNIQUE, libraryID INTEGER DEFAULT 1);
-            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+            CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
+        CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
             CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
             INSERT INTO fields VALUES (1, 'title'), (7, 'date');
             CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
@@ -254,7 +262,9 @@ class TestCollectionItemsYear:
             INSERT INTO itemDataValues VALUES (2, '2023-06-15');
             INSERT INTO itemData VALUES (1, 7, 2);
             INSERT INTO collectionItems VALUES (1, 1, 0);
-        """)
+
+        COMMIT;
+    """)
         conn.commit()
         conn.close()
 

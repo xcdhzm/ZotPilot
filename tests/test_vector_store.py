@@ -185,6 +185,30 @@ class TestVectorStore:
 
 
 class TestProbeChromaDbAccess:
+    @pytest.mark.parametrize("outcome", ["crash", "timeout", "spawn_error"])
+    def test_probe_failure_preserves_directory_and_detaches_stdio(self, tmp_path, monkeypatch, outcome):
+        import subprocess
+
+        db_path = tmp_path / "chroma"
+        db_path.mkdir()
+        marker = db_path / "chroma.sqlite3"
+        marker.write_bytes(b"original bytes")
+
+        def run(args, **kwargs):
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            assert kwargs["timeout"] > 0
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if outcome == "spawn_error":
+                raise OSError("Cannot spawn probe")
+            return subprocess.CompletedProcess(args, -11)
+
+        monkeypatch.setattr("zotpilot.vector_store.subprocess.run", run)
+        assert _probe_chroma_db_access(db_path) is False
+        assert marker.read_bytes() == b"original bytes"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["chroma"]
+
     def test_missing_dir_is_openable(self, tmp_path):
         assert _probe_chroma_db_access(tmp_path / "does-not-exist") is True
 

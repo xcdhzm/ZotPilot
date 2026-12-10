@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 import pickle
-import shutil
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -299,6 +298,23 @@ def _assemble(
     return ids, embeddings, documents, metadatas, skipped
 
 
+def _close_chroma_client(client) -> None:
+    """Release SQLite/HNSW handles before Windows directory renames."""
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
+    else:
+        # Older Chroma releases lack Client.close(). Recovery's temporary
+        # collection has no external users; remove only this system's cache entry.
+        from chromadb.api.shared_system_client import SharedSystemClient
+
+        system = client._system
+        system.stop()
+        identifier = client._identifier
+        if SharedSystemClient._identifier_to_system.get(identifier) is system:
+            SharedSystemClient._identifier_to_system.pop(identifier, None)
+
+
 def rebuild_collection(
     out_dir: Path,
     ids: list[str],
@@ -315,23 +331,26 @@ def rebuild_collection(
     out_dir.mkdir(parents=True, exist_ok=True)
     client = chromadb.PersistentClient(path=str(out_dir), settings=Settings(anonymized_telemetry=False))
     try:
-        client.delete_collection("chunks")
-    except Exception:  # noqa: BLE001 - collection may not exist yet
-        pass
-    collection = client.create_collection(
-        name="chunks",
-        metadata={"hnsw:space": "cosine", "embedding_dimensions": dim},
-        embedding_function=_NoEmbeddingFunction(),  # type: ignore[arg-type]
-    )
-    for start in range(0, len(ids), _ADD_BATCH):
-        end = start + _ADD_BATCH
-        collection.add(
-            ids=ids[start:end],
-            embeddings=embeddings[start:end],  # type: ignore[arg-type]
-            documents=documents[start:end],
-            metadatas=metadatas[start:end],  # type: ignore[arg-type]
+        try:
+            client.delete_collection("chunks")
+        except Exception:  # noqa: BLE001 - collection may not exist yet
+            pass
+        collection = client.create_collection(
+            name="chunks",
+            metadata={"hnsw:space": "cosine", "embedding_dimensions": dim},
+            embedding_function=_NoEmbeddingFunction(),  # type: ignore[arg-type]
         )
-    return collection.count()
+        for start in range(0, len(ids), _ADD_BATCH):
+            end = start + _ADD_BATCH
+            collection.add(
+                ids=ids[start:end],
+                embeddings=embeddings[start:end],  # type: ignore[arg-type]
+                documents=documents[start:end],
+                metadatas=metadatas[start:end],  # type: ignore[arg-type]
+            )
+        return collection.count()
+    finally:
+        _close_chroma_client(client)
 
 
 def _merge_live_only(
@@ -349,8 +368,11 @@ def _merge_live_only(
         return 0
     try:
         live_client = chromadb.PersistentClient(path=str(db_path), settings=Settings(anonymized_telemetry=False))
-        live = live_client.get_collection("chunks")
-        existing = live.get(include=["documents", "metadatas", "embeddings"])
+        try:
+            live = live_client.get_collection("chunks")
+            existing = live.get(include=["documents", "metadatas", "embeddings"])
+        finally:
+            _close_chroma_client(live_client)
     except Exception as exc:  # noqa: BLE001 - live index is best-effort only
         logger.warning("recover-index: live-merge skipped (%s)", exc)
         return 0
@@ -367,20 +389,23 @@ def _merge_live_only(
         return 0
 
     out_client = chromadb.PersistentClient(path=str(out_dir), settings=Settings(anonymized_telemetry=False))
-    collection = out_client.get_collection("chunks")
-    add_ids = [live_ids[i] for i in fresh]
-    add_embs = [list(embeddings[i]) for i in fresh]
-    add_docs = [(documents[i] if documents else "") for i in fresh]
-    add_metas = [((metadatas[i] if metadatas else None) or None) for i in fresh]
-    for start in range(0, len(add_ids), _ADD_BATCH):
-        end = start + _ADD_BATCH
-        collection.add(
-            ids=add_ids[start:end],
-            embeddings=add_embs[start:end],  # type: ignore[arg-type]
-            documents=add_docs[start:end],
-            metadatas=add_metas[start:end],  # type: ignore[arg-type]
-        )
-    return len(add_ids)
+    try:
+        collection = out_client.get_collection("chunks")
+        add_ids = [live_ids[i] for i in fresh]
+        add_embs = [list(embeddings[i]) for i in fresh]
+        add_docs = [(documents[i] if documents else "") for i in fresh]
+        add_metas = [((metadatas[i] if metadatas else None) or None) for i in fresh]
+        for start in range(0, len(add_ids), _ADD_BATCH):
+            end = start + _ADD_BATCH
+            collection.add(
+                ids=add_ids[start:end],
+                embeddings=add_embs[start:end],  # type: ignore[arg-type]
+                documents=add_docs[start:end],
+                metadatas=add_metas[start:end],  # type: ignore[arg-type]
+            )
+        return len(add_ids)
+    finally:
+        _close_chroma_client(out_client)
 
 
 # ---------------------------------------------------------------------------
@@ -410,24 +435,27 @@ def verify_recovery(
         raise RecoveryVerificationError("recovered index failed the read-only open probe")
 
     client = chromadb.PersistentClient(path=str(out_dir), settings=Settings(anonymized_telemetry=False))
-    collection = client.get_collection("chunks")
+    try:
+        collection = client.get_collection("chunks")
 
-    count = collection.count()
-    if count != expected_count:
-        raise RecoveryVerificationError(
-            f"count mismatch: recovered index has {count} chunks, expected {expected_count}"
-        )
+        count = collection.count()
+        if count != expected_count:
+            raise RecoveryVerificationError(
+                f"count mismatch: recovered index has {count} chunks, expected {expected_count}"
+            )
 
-    stored_dim = (collection.metadata or {}).get("embedding_dimensions")
-    if stored_dim is not None and stored_dim != dim:
-        raise RecoveryVerificationError(f"dimension mismatch: recovered index reports {stored_dim}, configured {dim}")
+        stored_dim = (collection.metadata or {}).get("embedding_dimensions")
+        if stored_dim is not None and stored_dim != dim:
+            raise RecoveryVerificationError(f"dimension mismatch: recovered index reports {stored_dim}, configured {dim}")
 
-    if sample_id is not None and sample_vector is not None:
-        result = collection.query(query_embeddings=[sample_vector], n_results=1)  # type: ignore[arg-type]
-        ids = result.get("ids") or [[]]
-        top = ids[0][0] if ids and ids[0] else None
-        if top != sample_id:
-            raise RecoveryVerificationError(f"round-trip self-NN failed: nearest to {sample_id} was {top}")
+        if sample_id is not None and sample_vector is not None:
+            result = collection.query(query_embeddings=[sample_vector], n_results=1)  # type: ignore[arg-type]
+            ids = result.get("ids") or [[]]
+            top = ids[0][0] if ids and ids[0] else None
+            if top != sample_id:
+                raise RecoveryVerificationError(f"round-trip self-NN failed: nearest to {sample_id} was {top}")
+    finally:
+        _close_chroma_client(client)
 
 
 # ---------------------------------------------------------------------------
@@ -460,10 +488,16 @@ def _swap_into_place(db_path: Path, out_dir: Path, report: RecoveryReport) -> No
         aside = db_path.with_name(f"{db_path.name}.pre-rescue-{time.time_ns()}")
         while aside.exists():
             aside = db_path.with_name(f"{db_path.name}.pre-rescue-{time.time_ns()}")
-        shutil.move(str(db_path), str(aside))
+        db_path.rename(aside)
         report.swapped_aside = aside
         report.log(f"moved previous index aside to {aside}")
-    shutil.move(str(out_dir), str(db_path))
+    try:
+        out_dir.rename(db_path)
+    except OSError:
+        if report.swapped_aside is not None:
+            report.swapped_aside.rename(db_path)
+            report.swapped_aside = None
+        raise
     report.swapped = True
     report.out_dir = db_path
     report.log(f"swapped recovered index into {db_path}")

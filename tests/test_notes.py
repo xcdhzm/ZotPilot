@@ -16,6 +16,7 @@ def _create_notes_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript("""
+        BEGIN;
         CREATE TABLE items (
             itemID INTEGER PRIMARY KEY,
             itemTypeID INTEGER,
@@ -23,6 +24,8 @@ def _create_notes_db(tmp_path: Path) -> Path:
             key TEXT UNIQUE,
             libraryID INTEGER DEFAULT 1
         );
+        CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+        INSERT INTO itemTypes VALUES (1, 'note'), (2, 'journalArticle'), (14, 'attachment'), (28, 'annotation');
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE itemNotes (
             itemID INTEGER PRIMARY KEY,
@@ -35,6 +38,8 @@ def _create_notes_db(tmp_path: Path) -> Path:
         CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
         CREATE TABLE itemTags (itemID INTEGER, tagID INTEGER);
         CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT);
+
+        COMMIT;
     """)
     conn.close()
     return db_path

@@ -1153,6 +1153,7 @@ def _cmd_reconcile(args) -> int:
         current_library_pdf_doc_ids,
         orphaned_index_doc_ids,
         reconcile_orphaned_index_docs,
+        zotero_orphan_protection,
     )
     from .vector_store import EmbeddingDimensionMismatchError, IndexUnavailableError, VectorStore
     from .zotero_client import ZoteroClient
@@ -1167,37 +1168,43 @@ def _cmd_reconcile(args) -> int:
         print(f"✗ Index unavailable (data left intact): {exc}")
         return 1
 
-    zotero = ZoteroClient(config.zotero_data_dir)
-    current = current_library_pdf_doc_ids(zotero)
-    dry_run = getattr(args, "dry_run", False)
-    force = getattr(args, "force", False)
+    zotero = ZoteroClient(config.zotero_data_dir, read_mode="snapshot")
+    try:
+        current = current_library_pdf_doc_ids(zotero)
+        dry_run = getattr(args, "dry_run", False)
+        force = getattr(args, "force", False)
 
-    if dry_run:
-        orphaned = sorted(orphaned_index_doc_ids(store, current))
-        print("ZotPilot Reconcile (dry run)")
-        print("=" * 50)
-        print(f"  Current library documents: {len(current)}")
-        print(f"  Orphaned indexed documents: {len(orphaned)}")
-        for doc_id in orphaned[:50]:
-            print(f"    - {doc_id}")
-        if len(orphaned) > 50:
-            print(f"    ... and {len(orphaned) - 50} more")
-        print("\n  No changes made. Re-run without --dry-run to reconcile"
-              f"{' (add --force for >25% deletions)' if not force else ''}.")
+        if dry_run:
+            orphaned = sorted(orphaned_index_doc_ids(store, current))
+            print("ZotPilot Reconcile (dry run)")
+            print("=" * 50)
+            print(f"  Current library documents: {len(current)}")
+            print(f"  Orphaned indexed documents: {len(orphaned)}")
+            for doc_id in orphaned[:50]:
+                print(f"    - {doc_id}")
+            if len(orphaned) > 50:
+                print(f"    ... and {len(orphaned) - 50} more")
+            print("\n  No changes made. Re-run without --dry-run to reconcile"
+                  f"{' (add --force for >25% deletions)' if not force else ''}.")
+            return 0
+
+        # Mirror Indexer._library_unreachable: an unmounted external drive must still
+        # refuse mass deletion even under --force (parity with the auto-callers).
+        library_unreachable = not Path(config.zotero_data_dir).exists()
+        protected, verified = zotero_orphan_protection(zotero, store, current)
+        summary = reconcile_orphaned_index_docs(
+            store, current, allow_mass_delete=force, library_unreachable=library_unreachable,
+            protected_doc_ids=protected, snapshot_verified=verified,
+        )
+        if summary.get("refused_mass_delete"):
+            print("✗ Reconciliation refused (no changes made):")
+            print(f"  {summary.get('skipped_reason', 'safety floor breached')}")
+            return 1
+        print(f"✓ Reconciled: deleted {summary['deleted_count']} orphaned document(s) from the index.")
         return 0
 
-    # Mirror Indexer._library_unreachable: an unmounted external drive must still
-    # refuse mass deletion even under --force (parity with the auto-callers).
-    library_unreachable = not Path(config.zotero_data_dir).exists()
-    summary = reconcile_orphaned_index_docs(
-        store, current, allow_mass_delete=force, library_unreachable=library_unreachable
-    )
-    if summary.get("refused_mass_delete"):
-        print("✗ Reconciliation refused (no changes made):")
-        print(f"  {summary.get('skipped_reason', 'safety floor breached')}")
-        return 1
-    print(f"✓ Reconciled: deleted {summary['deleted_count']} orphaned document(s) from the index.")
-    return 0
+    finally:
+        zotero.close()
 
 
 def _mask_secret(v: str) -> str:
@@ -1751,6 +1758,9 @@ def cmd_register(args):
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .netenv import sanitize_proxy_env
+
+    sanitize_proxy_env()
     from . import __version__
     parser = argparse.ArgumentParser(
         prog="zotpilot",

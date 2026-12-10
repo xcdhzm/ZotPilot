@@ -491,6 +491,9 @@ class TestSkipTracking:
              patch("zotpilot.indexer.JournalRanker"):
             indexer = Indexer(config)
         indexer.zotero.get_all_items_with_pdfs.return_value = items
+        indexer.zotero.snapshot_verified = True
+        indexer.zotero.get_existing_item_keys.return_value = {item.item_key for item in items}
+        indexer.zotero.item_exists.return_value = False
         indexer.store.get_indexed_doc_ids.return_value = set()
         indexer.store.get_indexed_doc_ids = MagicMock(return_value=set())
         return indexer
@@ -714,6 +717,9 @@ class TestSkipTracking:
         # First snapshot (start of run): all five present.
         # Second snapshot (end of run): K1 has disappeared (1/5 = 20%, below floor).
         indexer.zotero.get_all_items_with_pdfs.side_effect = [list(items), items[1:]]
+        indexer.zotero.get_existing_item_keys.side_effect = [
+            {item.item_key for item in items}, {item.item_key for item in items[1:]},
+        ]
         indexer.store.get_indexed_doc_ids.return_value = {"K1", "K2", "K3", "K4", "K5"}
         indexer.store.get_document_meta.return_value = None
         indexer.store.delete_document = MagicMock()

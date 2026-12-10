@@ -284,11 +284,14 @@ def _get_zotero():
                 from .zotero_client import ZoteroClient
 
                 override = _get_library_override()
+                # Read tools are long-lived via this singleton. "wal" keeps every
+                # query WAL-aware and live, so items synced after MCP startup stay
+                # visible (a snapshot/immutable client would freeze the view).
                 if override and override["library_type"] == "group":
                     lib_id = ZoteroClient.resolve_group_library_id(_config.zotero_data_dir, int(override["library_id"]))
-                    _zotero = ZoteroClient(_config.zotero_data_dir, library_id=lib_id)
+                    _zotero = ZoteroClient(_config.zotero_data_dir, library_id=lib_id, read_mode="wal")
                 else:
-                    _zotero = ZoteroClient(_config.zotero_data_dir)
+                    _zotero = ZoteroClient(_config.zotero_data_dir, read_mode="wal")
     return _zotero
 
 

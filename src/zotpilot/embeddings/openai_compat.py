@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from ..netenv import is_local_url
 from .gemini import EmbeddingError
 
 logger = logging.getLogger(__name__)
@@ -188,7 +189,7 @@ class OpenAICompatEmbedder:
             sent_dimensions = self._send_dimensions
             dims_fallback = False
             try:
-                with httpx.Client(timeout=self.timeout) as client:
+                with httpx.Client(timeout=self.timeout, trust_env=not is_local_url(self.base_url)) as client:
                     response = client.post(url, headers=headers, json=_build_payload())
                     response.raise_for_status()
                     data: dict[str, Any] = response.json()

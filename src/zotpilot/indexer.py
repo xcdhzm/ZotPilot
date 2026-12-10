@@ -7,6 +7,7 @@ import re
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from .index_authority import (
     mark_in_progress,
     reconcile_orphaned_index_docs,
     record_table_failure,
+    zotero_orphan_protection,
 )
 from .index_progress import ProgressSink, emit_progress
 from .journal_ranker import JournalRanker
@@ -132,7 +134,7 @@ class Indexer:
 
     def __init__(self, config: Config):
         self.config = config
-        self.zotero = ZoteroClient(config.zotero_data_dir)
+        self.zotero = ZoteroClient(config.zotero_data_dir, read_mode="snapshot")
 
         self.chunker = Chunker(
             chunk_size=config.chunk_size,
@@ -176,6 +178,29 @@ class Indexer:
             )
         else:
             self._vision_api = None
+
+    @contextmanager
+    def _pdf_input(self, item: ZoteroItem):
+        """Keep converted EPUBs alive through extraction and deferred vision."""
+        if getattr(item, "content_type", "application/pdf") != "application/epub+zip":
+            yield item.pdf_path
+            return
+        from .epub import epub_to_pdf
+
+        path = epub_to_pdf(item.pdf_path)
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _reconcile_library(self, items: list[ZoteroItem]) -> dict:
+        """Read protections and double-check orphans in the same private snapshot."""
+        current = {item.item_key for item in items if item.pdf_path and item.pdf_path.exists()}
+        protected, verified = zotero_orphan_protection(self.zotero, self.store, current)
+        return reconcile_orphaned_index_docs(
+            self.store, current, protected_doc_ids=protected, snapshot_verified=verified,
+            library_unreachable=self._library_unreachable(),
+        )
 
     def _assert_config_hash_current(self) -> None:
         """Block incremental backfills when the embedding-space hash drifted."""
@@ -224,13 +249,14 @@ class Indexer:
             return []
         from .feature_extraction.formula_ocr import recognize_formulas
 
-        return recognize_formulas(
-            item.pdf_path,
-            self._get_formula_provider(),
-            max_formulas_per_doc=self.config.formula_ocr_max_formulas_per_doc,
-            max_formulas_per_page=self.config.formula_ocr_max_formulas_per_page,
-            min_confidence=self.config.formula_ocr_min_confidence,
-        )
+        with self._pdf_input(item) as pdf_path:
+            return recognize_formulas(
+                pdf_path,
+                self._get_formula_provider(),
+                max_formulas_per_doc=self.config.formula_ocr_max_formulas_per_doc,
+                max_formulas_per_page=self.config.formula_ocr_max_formulas_per_page,
+                min_confidence=self.config.formula_ocr_min_confidence,
+            )
 
     def index_formulas(
         self,
@@ -419,6 +445,26 @@ class Indexer:
         journal: IndexJournal | None = None,
         progress_sink: ProgressSink | None = None,
     ) -> dict:
+        """Index the library and clean temporary EPUB PDFs on every exit path."""
+        with ExitStack() as stack:
+            return self._index_all(
+                force_reindex, limit, item_key, item_keys, title_pattern, max_pages,
+                batch_size, journal, progress_sink, _pdf_stack=stack,
+            )
+
+    def _index_all(
+        self,
+        force_reindex: bool = False,
+        limit: int | None = None,
+        item_key: str | None = None,
+        item_keys: list[str] | None = None,
+        title_pattern: str | None = None,
+        max_pages: int = 0,
+        batch_size: int | None = None,
+        journal: IndexJournal | None = None,
+        progress_sink: ProgressSink | None = None,
+        _pdf_stack: ExitStack | None = None,
+    ) -> dict:
         """
         Index all PDFs in Zotero library.
 
@@ -452,7 +498,9 @@ class Indexer:
             max_pages=max_pages,
             batch_size=batch_size,
         )
+        self.zotero.refresh()
         items = self.zotero.get_all_items_with_pdfs()
+        library_items = list(items)
         skipped_no_pdf: list[dict] = []
         kept_items: list = []
         for i in items:
@@ -488,12 +536,7 @@ class Indexer:
         if len(unique_items) < len(items):
             logger.info(f"Deduplicated {len(items) - len(unique_items)} duplicate item(s)")
         items = unique_items
-        current_doc_ids = {item.item_key for item in items}
-        reconciliation = reconcile_orphaned_index_docs(
-            self.store,
-            current_doc_ids,
-            library_unreachable=self._library_unreachable(),
-        )
+        reconciliation = self._reconcile_library(library_items)
         if reconciliation.get("refused_mass_delete"):
             logger.warning(
                 "Indexer: refused to delete orphaned indexed document(s) — %s",
@@ -652,13 +695,20 @@ class Indexer:
             to_index.append(item)
 
         # Filter long documents
+        pdf_inputs: dict[str, Path] = {}
+
+        def pdf_input(item):
+            if item.item_key not in pdf_inputs:
+                pdf_inputs[item.item_key] = _pdf_stack.enter_context(self._pdf_input(item))
+            return pdf_inputs[item.item_key]
+
         long_items: list[tuple[ZoteroItem, int]] = []
         if max_pages and max_pages > 0:
             import fitz
             short_items = []
             for item in to_index:
                 try:
-                    doc = fitz.open(str(item.pdf_path))
+                    doc = fitz.open(str(pdf_input(item)))
                     pages = len(doc)
                     doc.close()
                     if pages > max_pages:
@@ -766,7 +816,7 @@ class Indexer:
                     f"title={item.title!r}, pdf={item.pdf_path}"
                 )
                 extraction = extract_document(
-                    item.pdf_path,
+                    pdf_input(item),
                     write_images=True,
                     images_dir=figures_dir,
                     ocr_language=self.config.ocr_language,
@@ -1135,26 +1185,15 @@ class Indexer:
         if counts["indexed"] > 0 or counts["already_indexed"] > 0:
             self._config_hash_path.write_text(config_hash)
 
-        # Deletions can land in Zotero while a long indexing run is already in
-        # progress. Reconcile once more at the end so a document that was still
-        # visible at startup but moved to trash during this run is removed from
-        # Chroma immediately, without requiring a second index_library call.
-        # Skip when nothing was indexed this call: the startup reconciliation
-        # (above) already reflects current state, and a second full library scan
-        # per no-op/small batch call is pure overhead (the default batch_size
-        # makes many such calls). A run that committed nothing spanned no
-        # meaningful window for new deletions.
+        # A fresh verified snapshot is required for end-of-run cleanup too.
         if counts["indexed"] > 0:
-            final_current_doc_ids = {
-                item.item_key
-                for item in self.zotero.get_all_items_with_pdfs()
-                if item.pdf_path and item.pdf_path.exists()
-            }
-            final_reconciliation = reconcile_orphaned_index_docs(
-                self.store,
-                final_current_doc_ids,
-                library_unreachable=self._library_unreachable(),
-            )
+            try:
+                self.zotero.refresh()
+                final_items = self.zotero.get_all_items_with_pdfs()
+                final_reconciliation = self._reconcile_library(final_items)
+            except Exception as exc:
+                logger.warning("Indexer: refused end-of-run orphan reconciliation: %s", exc)
+                final_reconciliation = {"deleted_count": 0}
             if final_reconciliation.get("refused_mass_delete"):
                 logger.warning(
                     "Indexer: refused end-of-run orphan reconciliation — %s",
@@ -1178,9 +1217,13 @@ class Indexer:
         if item.pdf_path is None or not item.pdf_path.exists():
             raise FileNotFoundError(f"PDF not found for {item.item_key}")
 
+        with self._pdf_input(item) as pdf_path:
+            return self._index_pdf_detailed(item, pdf_path)
+
+    def _index_pdf_detailed(self, item: ZoteroItem, pdf_path: Path) -> tuple[int, int, str, dict, str]:
         figures_dir = self.config.chroma_db_path.parent / "figures"
         extraction = extract_document(
-            item.pdf_path,
+            pdf_path,
             write_images=True,
             images_dir=figures_dir,
             ocr_language=self.config.ocr_language,
