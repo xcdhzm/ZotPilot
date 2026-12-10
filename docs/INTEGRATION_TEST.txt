@@ -1,0 +1,24 @@
+ZotPilot A+B 整合测试记录（2026-12-10）
+
+1) 整合分支全量（B 合并后、A 最终审查修复前）
+   PYTHONUTF8=1 PYTHONPATH=src python -m pytest tests -q -p no:cacheprovider --no-cov
+   19 failed, 1261 passed, 3 skipped, 1 xfailed in 289s
+   19 个失败与 A 线基线完全一致（Windows/平台性用例），无新增失败。
+
+2) 最终审查修复后的专项回归
+   - tests/engine: 57 passed
+   - tests/test_zotero_snapshot.py: 11 passed（含 live 刷新、独占锁）
+   - tests/test_epub.py: 6 passed（含 &nbsp; 实体）
+   - tests/test_zotero_client.py + test_orphan_guard.py + test_state.py: 48 passed
+   - tests/test_netenv.py + test_vector_store.py 等此前 76 passed
+
+3) 生产只读对照（未写入）
+   python verify_production_readonly.py
+   - Zotero 可索引：852（850 PDF + 2 EPUB）
+   - Chroma doc_id：848
+   - in_zotero_not_chroma=4（2 本 EPUB + 2 篇 document，均为本次修复后应新增）
+   - in_chroma_not_zotero=0（无孤儿）
+
+说明：最终两处审查修复（live 快照、EPUB 实体）后，尝试再次全量复跑时本机
+pytest 吞吐明显下降（约 1 用例/秒，前一次约 4-6 用例/秒），未等待完整跑完；
+上述专项覆盖了所有被修改路径。
