@@ -54,8 +54,10 @@ class ZoteroSource:
         if not db.is_file():
             raise FileNotFoundError(db)
         try:
-            has_wal = wal.exists() and wal.stat().st_size > 0
-            if has_wal and self.read_mode == "auto":
+            # Always snapshot in auto mode: a live Zotero may hold a write lock
+            # even with an empty WAL, and a direct read then fails with
+            # "database is locked" mid-diagnose or mid-index.
+            if self.read_mode == "auto":
                 self._temp = tempfile.TemporaryDirectory(
                     prefix="zotpilot-source-", ignore_cleanup_errors=True
                 )
