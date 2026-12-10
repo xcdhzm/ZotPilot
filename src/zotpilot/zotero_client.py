@@ -370,6 +370,7 @@ class ZoteroClient:
                 JOIN items ON COALESCE(ia.parentItemID, ia.itemID) = items.itemID
                 WHERE ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
+                  AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
                   AND items.libraryID = ?
             """, (self.library_id,)).fetchall())
 
@@ -385,6 +386,7 @@ class ZoteroClient:
                       SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
                   )
                       AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
+                      AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
                       AND base.libraryID = ?
                       AND COALESCE(ia.parentItemID, ia.itemID) NOT IN ({placeholders})
                     GROUP BY ia.contentType
@@ -399,6 +401,7 @@ class ZoteroClient:
                       SELECT itemTypeID FROM itemTypes WHERE typeName IN ('note','annotation')
                   )
                       AND base.itemID NOT IN (SELECT itemID FROM deletedItems)
+                      AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
                       AND base.libraryID = ?
                     GROUP BY ia.contentType
                 """, (self.library_id,)).fetchall()
@@ -431,6 +434,7 @@ class ZoteroClient:
                   AND base.libraryID = ?
                   AND ia.contentType IN ('application/pdf', 'application/epub+zip')
                   AND ia.linkMode IN (0, 1, 2)
+                  AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
             """, (self.library_id,)).fetchall()
         finally:
             conn.close()
