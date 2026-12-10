@@ -17,6 +17,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Lone UTF-16 surrogates from broken PDF ToUnicode CMaps (common in Chinese
+# journal scans). ChromaDB json-encodes documents and metadata, and json.dumps
+# refuses to encode an unpaired \ud800-\udfff -- the whole document write aborts
+# with "UnicodeEncodeError: surrogates not allowed". Map them to U+FFFD instead.
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _sanitize_text(value):
+    return _SURROGATE_RE.sub("�", value) if isinstance(value, str) else value
+
+
+def _sanitize_meta(meta):
+    return {k: _sanitize_text(v) for k, v in meta.items()}
+
 # Crash-isolated probe timeout (Decision (d)): the read-only probe runs in a
 # subprocess so a Rust-side segfault can't kill the caller; the timeout bounds a
 # hung open (e.g. lock contention) and classifies it as unavailable.
@@ -58,6 +72,12 @@ def _probe_chroma_db_access(db_path: Path) -> bool:
             capture_output=True,
             text=True,
             timeout=_PROBE_TIMEOUT_SECONDS,
+            # Windows fix: when ZotPilot runs as an MCP stdio server, the probe
+            # subprocess inherits a stdio pipe on fd 0 and Python 3.14's
+            # PyFile_NewStdPrinter blocks probing it during interpreter init.
+            # Using DEVNULL makes the interpreter initialize immediately.
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         return False
@@ -195,6 +215,10 @@ class VectorStore:
                 f"ids={n}, documents={len(documents)}, embeddings={len(embeddings)}, "
                 f"metadatas={len(metadatas)} (embedding provider returned a wrong count)"
             )
+        # Sanitize only after the alignment check -- counts are preserved, and a
+        # misaligned batch must still fail loudly rather than be silently fixed.
+        documents = [_sanitize_text(d) for d in documents]
+        metadatas = [_sanitize_meta(m) for m in metadatas]
         self.collection.add(ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas)
 
     def add_chunks(self, doc_id: str, doc_meta: dict, chunks: list[Chunk]) -> None:

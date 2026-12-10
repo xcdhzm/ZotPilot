@@ -13,6 +13,7 @@ bug class.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import urllib.parse
 from typing import Any
@@ -35,14 +36,24 @@ MAX_BATCH_SIZE = 2048
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+# Lone UTF-16 surrogates emitted by broken PDF ToUnicode CMaps; json.dumps refuses
+# to encode them, so the embedding request dies before leaving the client.
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
 
 def _truncate_text(text: str, max_chars: int = SAFE_INPUT_CHARS) -> str:
     """Keep inputs comfortably below the per-text token limit.
 
     Copied from ``dashscope.py`` as a module-level function to avoid
     cross-provider coupling.
+
+    Also scrubs lone UTF-16 surrogates. Broken ToUnicode CMaps in some PDFs
+    (common in Chinese journal scans) yield unpaired \\ud800-\\udfff, which
+    json.dumps cannot encode -- the request then dies with
+    ``UnicodeEncodeError: surrogates not allowed`` before it ever reaches the
+    server. Replacing them with U+FFFD keeps those documents indexable.
     """
-    text = (text or "").strip()
+    text = _SURROGATE_RE.sub("�", (text or "").strip())
     if len(text) <= max_chars:
         return text
     return text[:max_chars].rsplit("\n", 1)[0].strip() or text[:max_chars].strip()

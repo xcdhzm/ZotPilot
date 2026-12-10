@@ -27,8 +27,31 @@ def _check_skill_drift():
         pass  # Do not crash the server on drift detection failure
 
 
+def _redirect_pymupdf_messages():
+    """Keep PyMuPDF's parse log off stdout.
+
+    MCP speaks JSON-RPC over stdout. pymupdf4llm's document parser collects its
+    log in a StringIO and then flushes it with ``pymupdf.message()``
+    (helpers/document_layout.py, "=== Document parser messages ===" followed by
+    the per-page "OCR on page.number=N/M." lines). PyMuPDF writes that to stdout
+    at the C level, so an indexing call emits non-JSON lines into the protocol
+    stream. The client errors on the first one, stops draining the pipe, and the
+    server blocks forever on the next write -- indexing hangs with the CPU busy
+    and no progress. Point PyMuPDF at stderr instead.
+    """
+    try:
+        import sys
+
+        import pymupdf
+
+        pymupdf.set_messages(stream=sys.stderr)
+    except Exception:
+        pass  # never let a cosmetic fix stop the server from starting
+
+
 def main():
     """Run the MCP server."""
+    _redirect_pymupdf_messages()
     _check_skill_drift()
     mcp.run()
 
