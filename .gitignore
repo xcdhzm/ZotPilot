@@ -66,3 +66,7 @@ MagicMock/
 
 # Connector browser-extension build artifacts (distributed via GitHub Release)
 zotpilot-connector-*.zip
+
+# Local validation artifacts (Codex/review logs, temp roots)
+logs/
+.test-runtime/
