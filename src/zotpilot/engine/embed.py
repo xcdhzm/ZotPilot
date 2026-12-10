@@ -3,10 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from types import FunctionType, MethodType
 from urllib.parse import urlsplit
-
-import httpx
 
 from zotpilot.embeddings import create_embedder
 from zotpilot.embeddings.base import EmbeddingError
@@ -20,31 +17,6 @@ def is_local_url(url: str | None) -> bool:
     return bool(url) and urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
 
 
-class _DirectHTTPX:
-    """A private module facade; never patch httpx or process proxy variables."""
-    def __getattr__(self, name):
-        return getattr(httpx, name)
-
-    @staticmethod
-    def Client(*args, **kwargs):
-        return httpx.Client(*args, **{**kwargs, "trust_env": False})
-
-
-def _isolate_httpx(provider) -> None:
-    if not is_local_url(getattr(provider, "base_url", None)):
-        return
-    # Reuse the upstream retry/parser implementations with an instance-local HTTP factory.
-    # Their functions resolve httpx in module globals; copy globals instead of modifying them.
-    for name in ("_post_with_retry", "_embed_batch"):
-        method = getattr(provider, name, None)
-        function = getattr(method, "__func__", None)
-        if function is not None and "httpx" in function.__globals__:
-            isolated = FunctionType(function.__code__, {**function.__globals__, "httpx": _DirectHTTPX()},
-                                    function.__name__, function.__defaults__, function.__closure__)
-            isolated.__kwdefaults__ = function.__kwdefaults__
-            setattr(provider, name, MethodType(isolated, provider))
-
-
 class EngineEmbedder:
     def __init__(self, provider, batch_size: int = 16) -> None:
         if provider is None:
@@ -54,7 +26,6 @@ class EngineEmbedder:
         self.provider = provider
         self.dimensions = provider.dimensions
         self.batch_size = batch_size
-        _isolate_httpx(provider)
 
     def embed_texts(self, texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
         clean = [sanitize_text(text) for text in texts]
